@@ -6,9 +6,22 @@
   <meta name="theme-color" content="#f7f8fa">
   <meta name="description" content="Swap a face onto a short video with InsightFace inswapper_128 — a synthetic-media study deployment.">
   <title>Deepfake Study — Face Swap</title>
-  <link rel="stylesheet" href="./styles.css?v=swap-3">
+  <link rel="stylesheet" href="./styles.css?v=swap-4">
 </head>
 <body>
+  <div id="gate" class="gate" hidden>
+    <div class="gate-card">
+      <span class="wordmark-icon">D</span>
+      <h1>This server is password protected</h1>
+      <p>Enter the access password to use the face swap. It is not stored after you close the tab.</p>
+      <form id="gate-form">
+        <input id="gate-password" type="password" autocomplete="current-password" placeholder="Password" aria-label="Server password" required>
+        <button type="submit" class="button button-primary">Unlock</button>
+      </form>
+      <p id="gate-error" class="gate-error" hidden></p>
+    </div>
+  </div>
+
   <main class="page">
     <header class="topbar">
       <a class="wordmark" href="./" aria-label="Deepfake Study home">
@@ -25,6 +38,13 @@
       <div id="backend-status" class="backend-status" role="status">
         <span class="status-dot" aria-hidden="true"></span>
         <span id="backend-status-text">Checking temporary backend…</span>
+      </div>
+      <div id="server-window" class="server-window" hidden>
+        <div class="server-window-top">
+          <span id="server-window-label">Server window</span>
+          <span id="server-window-count">—</span>
+        </div>
+        <div class="server-window-track"><div id="server-window-fill"></div></div>
       </div>
     </section>
 
@@ -61,6 +81,7 @@
           </div>
           <button class="picker-change" type="button" hidden>Choose a different video</button>
         </div>
+        <p id="video-estimate" class="video-estimate" aria-live="polite" hidden></p>
 
         <div class="controls">
           <button id="swap" class="button button-primary" type="button">
@@ -128,6 +149,6 @@
       <span>Study deployment of the InsightFace video face swap · buffalo_l detection + inswapper_128 on CPU · temporary Actions backend behind a Cloudflare tunnel</span>
     </footer>
   </main>
-  <script src="./app.js?v=swap-3" defer></script>
+  <script src="./app.js?v=swap-4" defer></script>
 </body>
 </html>

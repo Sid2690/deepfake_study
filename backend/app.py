@@ -4,6 +4,7 @@ The static GitHub Pages UI uploads a source image and a target video, calls
 `predict`, and renders the result video from the JSON payload; the Blocks UI
 below is a readable fallback for anyone opening the temporary tunnel directly.
 """
+import hmac
 import json
 import os
 import sys
@@ -12,6 +13,8 @@ import time
 from pathlib import Path
 
 import gradio as gr
+from fastapi import Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -71,8 +74,32 @@ SAMPLING_CHOICES = ["All frames", "Every 2nd frame", "Every 3rd frame"]
 QUALITY_MAP = {"Best": 1, "Balanced": None, "Fastest": 16}  # None = server default
 STEP_MAP = {"All frames": 1, "Every 2nd frame": 2, "Every 3rd frame": 3}
 
+# ---------------------------------------------------------------------------
+# Job store. A swap can run for many minutes, so its state lives server-side
+# under a client-generated id. The Pages UI saves that id in localStorage and
+# polls /api/job/{id}; if the tab is closed and reopened (or the page reloads)
+# the job is picked up where it left off. When the 6-hour server rotates, the
+# in-memory store is gone with it — the UI then reports "server restarted".
+# ---------------------------------------------------------------------------
+_JOBS: dict[str, dict] = {}
+_JOBS_LOCK = threading.Lock()
+JOB_TTL = 6 * 3600
 
-def predict(source_image, target_video, quality_mode, sample_mode, progress=gr.Progress()):
+
+def _job_put(job_id: str, **fields) -> None:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if job is not None:
+            job.update(fields)
+
+
+def _job_get(job_id: str):
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        return dict(job) if job else None
+
+
+def predict(source_image, target_video, quality_mode, sample_mode, job_id="", progress=gr.Progress()):
     """Swap the face from the source image onto every face in the video."""
     if source_image is None:
         raise gr.Error("Upload a source image first.")
@@ -80,6 +107,29 @@ def predict(source_image, target_video, quality_mode, sample_mode, progress=gr.P
         raise gr.Error("Upload a target video first.")
     det_every = QUALITY_MAP.get(quality_mode, None)
     frame_step = STEP_MAP.get(sample_mode, 1)
+    job_id = (job_id or "").strip() or f"blocks-{int(time.time() * 1000)}"
+
+    with _JOBS_LOCK:
+        # Bound the store: a public server can accumulate jobs for hours.
+        if len(_JOBS) > 500:
+            finished = sorted(
+                (j for j in _JOBS.values() if j.get("status") in ("done", "error")),
+                key=lambda j: j.get("finished_at") or 0,
+            )
+            for old in finished[: len(_JOBS) - 500]:
+                _JOBS.pop(old["job_id"], None)
+        _JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "running",
+            "progress": 0.0,
+            "desc": "Starting…",
+            "payload": None,
+            "error": None,
+            "quality": quality_mode,
+            "sampling": sample_mode,
+            "started_at": time.time(),
+            "finished_at": None,
+        }
 
     if isinstance(source_image, dict):  # gr.Image could hand back a file dict in some modes
         image_path = source_image.get("path")
@@ -98,6 +148,13 @@ def predict(source_image, target_video, quality_mode, sample_mode, progress=gr.P
 
     def _cb(fraction, done, total):
         progress(min(0.99, float(fraction)), desc=f"Swapping faces — frame {done} / {total}")
+        _job_put(
+            job_id,
+            progress=min(0.99, float(fraction)),
+            desc=f"Frame {done} / {total}",
+            frames_done=done,
+            frames_total=total,
+        )
 
     t0 = time.perf_counter()
     try:
@@ -106,8 +163,21 @@ def predict(source_image, target_video, quality_mode, sample_mode, progress=gr.P
             det_every=det_every, frame_step=frame_step,
         )
     except SwapInputError as exc:
+        _job_put(job_id, status="error", error=str(exc), finished_at=time.time())
         raise gr.Error(str(exc)) from exc
+    except Exception as exc:  # never leave the UI polling a zombie job
+        _job_put(job_id, status="error", error=str(exc), finished_at=time.time())
+        raise
     payload["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    _job_put(
+        job_id,
+        status="done",
+        progress=1.0,
+        desc="Complete",
+        payload=payload,
+        video_path=out_path,
+        finished_at=time.time(),
+    )
     return out_path, payload
 
 
@@ -146,17 +216,105 @@ with gr.Blocks(title="Deepfake Study — Face Swap", css=CUSTOM_CSS, theme=gr.th
                 with gr.Row():
                     btn = gr.Button("Swap faces", variant="primary", scale=3)
                     clr = gr.Button("Clear", variant="secondary", scale=1)
+                job_id_box = gr.Textbox(value="", visible=False, label="job id")
         with gr.Column(scale=5, min_width=300):
             out_video = gr.Video(label="Swapped video")
             status = gr.JSON(label="Status data", visible=False)
 
-    btn.click(predict, inputs=[src, vid, quality, sampling], outputs=[out_video, status])
-    clr.click(lambda: (None, None, "Balanced", "All frames", None, None), outputs=[src, vid, quality, sampling, out_video, status])
+    btn.click(predict, inputs=[src, vid, quality, sampling, job_id_box], outputs=[out_video, status])
+    clr.click(lambda: (None, None, "Balanced", "All frames", "", None, None), outputs=[src, vid, quality, sampling, job_id_box, out_video, status])
 
     gr.HTML(
         f"<div class='result-note'>Study deployment of the InsightFace video face swap. Caps per job: "
         f"{MAX_FRAMES} frames, 90 MB video, 15 MB image. Time depends on the quality and sampling settings.</div>"
     )
+
+
+# ---------------------------------------------------------------------------
+# Password gate. The deployment owner sets the repository secret `security`
+# (the workflow passes it through as the `security` environment variable).
+# When set, every Gradio API call must carry the matching X-FaceSwap-Token
+# header; the Pages UI asks the visitor for the password once per session and
+# then sends it on every request. When the secret is absent the server is
+# open, exactly as before.
+#
+# Gradio's `auth_dependency` guards the whole app (including /gradio_api and
+# the result-file download). Custom routes must be added *after* launch()
+# because launch() rebuilds the FastAPI app, and they are NOT covered by
+# `auth_dependency` — so /healthz (readiness probe) and /api/deepfake-status
+# (preflight: tells the UI a password is required) stay public, while the
+# job/probe helpers check the same header token explicitly.
+# ---------------------------------------------------------------------------
+PASSWORD = os.environ.get("security", "").strip()
+
+
+def _auth_dependency(request):
+    if not PASSWORD:
+        return "anonymous"
+    token = request.headers.get("x-faceswap-token", "")
+    return "visitor" if hmac.compare_digest(token, PASSWORD) else None
+
+
+async def _require_token(request: Request):
+    if PASSWORD and not hmac.compare_digest(
+        request.headers.get("x-faceswap-token", ""), PASSWORD
+    ):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _gated():
+    return [Depends(_require_token)] if PASSWORD else []
+
+
+def _add_helper_routes(app) -> None:
+    @app.get("/healthz")
+    def _healthz():
+        return {"ok": True, "password_required": bool(PASSWORD)}
+
+    @app.get("/api/deepfake-status")
+    def _server_status():
+        """Public server metadata used by the Pages UI."""
+        return {
+            "password_required": bool(PASSWORD),
+            "model": "inswapper_128 (buffalo_l)",
+            "max_frames": MAX_FRAMES,
+            "max_video_mb": MAX_VIDEO_BYTES // (1024 * 1024),
+            "max_image_mb": MAX_IMAGE_BYTES // (1024 * 1024),
+        }
+
+    @app.get("/api/job/{job_id}", dependencies=_gated())
+    def _job_status(job_id: str):
+        """Poll a swap job's live state (survives page reloads)."""
+        job = _job_get(job_id)
+        if job is None:
+            return JSONResponse({"status": "unknown", "job_id": job_id}, status_code=404)
+        return job
+
+    @app.post("/api/probe", dependencies=_gated())
+    def _probe_video(video: dict):
+        """Read a video's duration / fps / frame count so the UI can estimate.
+
+        Only metadata is returned; the path must point at a real file that the
+        upload endpoint just created.
+        """
+        path = str((video or {}).get("path") or "")
+        if not path or ".." in path or not os.path.isfile(path):
+            raise gr.Error("The uploaded video could not be found on the server.")
+        cap = cv2.VideoCapture(path)
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        cap.release()
+        duration = round(frames / fps, 2) if fps > 0 and frames > 0 else 0.0
+        return {
+            "fps": round(fps, 3),
+            "frames": frames,
+            "duration_s": duration,
+            "width": width,
+            "height": height,
+            "capped_frames": max(0, frames - MAX_FRAMES),
+        }
 
 
 if __name__ == "__main__":
@@ -172,4 +330,23 @@ if __name__ == "__main__":
                 print(f"Warm-up failed: {exc}", flush=True)
 
         threading.Thread(target=_warm, name="model-warmup", daemon=True).start()
-    demo.launch(server_name="0.0.0.0", server_port=7860, show_error=True)
+
+    # swap.py writes finished videos under SWAP_OUTPUT_DIR; allow Gradio's
+    # (auth-gated) file endpoint to serve exactly that folder so the Pages UI
+    # can fetch results with the password header and play them from a blob.
+    _results_dir = os.environ.get("SWAP_OUTPUT_DIR", "/tmp/swap-outputs")
+    Path(_results_dir).mkdir(parents=True, exist_ok=True)
+    demo.launch(
+        server_name="0.0.0.0",
+        server_port=7860,
+        show_error=True,
+        prevent_thread_lock=True,
+        auth_dependency=_auth_dependency,
+        allowed_paths=[_results_dir],
+    )
+    _add_helper_routes(demo.app)
+    if PASSWORD:
+        print("Password gate enabled (secret 'security').", flush=True)
+    print(f"Gradio API listening on http://0.0.0.0:7860", flush=True)
+    # launch() runs the server in a background thread; keep this process alive.
+    threading.Event().wait()

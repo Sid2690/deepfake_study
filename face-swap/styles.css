@@ -409,6 +409,81 @@ body {
 .result-actions .button { align-self: flex-start; }
 .download-hint { font-size: 11px; color: #9aa1ab; }
 
+/* Password gate overlay */
+.gate {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(247, 248, 250, 0.92);
+  backdrop-filter: blur(4px);
+}
+.gate[hidden] { display: none; }
+.gate-card {
+  width: 100%;
+  max-width: 380px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  padding: 28px 24px;
+  box-shadow: 0 12px 40px rgba(32, 36, 42, 0.10);
+  text-align: left;
+}
+.gate-card h1 { font: 500 22px Georgia, "Times New Roman", serif; margin: 12px 0 6px; }
+.gate-card p { color: var(--muted); font-size: 12.5px; margin: 0 0 16px; }
+.gate-card form { display: flex; gap: 8px; }
+.gate-card input {
+  flex: 1;
+  min-width: 0;
+  min-height: 42px;
+  padding: 8px 12px;
+  border: 1px solid #dfe3e8;
+  border-radius: 6px;
+  font: 13px system-ui, sans-serif;
+  color: var(--ink);
+  background: #fff;
+}
+.gate-error { color: var(--danger) !important; margin: 12px 0 0 !important; font-weight: 600; }
+
+/* Server window countdown (start → end of the 6 h rotation) */
+.server-window { margin-top: 10px; max-width: 460px; }
+.server-window-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-bottom: 5px;
+}
+#server-window-count { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.server-window-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+#server-window-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.6s linear;
+}
+
+/* Per-video time estimate under the target-video picker */
+.video-estimate {
+  margin: -6px 2px 16px;
+  font-size: 12px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
 .page-footer {
   margin-top: 34px;
   padding-top: 16px;

@@ -69,12 +69,18 @@ jobs:
 
       - name: Start Gradio API
         shell: bash
+        env:
+          # Repository secret `security` becomes the access password. When it
+          # is empty the server stays open (the UI then hides the password box).
+          security: ${{ secrets.security }}
         run: |
           set -euo pipefail
           nohup env GRADIO_ANALYTICS_ENABLED=False MAX_FRAMES=3600 DET_EVERY=8 DET_SIZE=640x640 python -u backend/app.py > /tmp/deepfake-study-gradio.log 2>&1 &
           echo $! > /tmp/deepfake-study-gradio.pid
           for i in $(seq 1 120); do
-            if curl -fsS http://127.0.0.1:7860/ >/dev/null; then
+            # /healthz is deliberately ungated so the probe works with or
+            # without the password secret set.
+            if curl -fsS http://127.0.0.1:7860/healthz >/dev/null; then
               echo "Gradio API is responding on port 7860"
               exit 0
             fi
@@ -152,7 +158,7 @@ jobs:
             if [ -z "$IP" ]; then
               IP="$(curl -fsS --connect-timeout 5 --max-time 10 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=${HOST}&type=A" 2>/dev/null | python3 -c 'import json,sys; a=json.load(sys.stdin).get("Answer") or []; print(next((x["data"] for x in a if x.get("type")==1), ""))' 2>/dev/null || true)"
             fi
-            if [ -n "$IP" ] && curl -fsS --connect-timeout 5 --max-time 10 --resolve "${HOST}:443:${IP}" "$TUNNEL_URL/" >/dev/null 2>&1; then
+            if [ -n "$IP" ] && curl -fsS --connect-timeout 5 --max-time 10 --resolve "${HOST}:443:${IP}" "$TUNNEL_URL/healthz" >/dev/null 2>&1; then
               READY=1
               break
             fi

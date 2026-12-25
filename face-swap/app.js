@@ -3,18 +3,36 @@
  * The UI is served from GitHub Pages; inference runs on a temporary GitHub
  * Actions server exposed through a Cloudflare quick tunnel. The current
  * endpoint lives in backend.json, published by the temporary-model-server
- * workflow. The backend is a Gradio API, so the call sequence is:
+ * workflow. The backend is a Gradio 5 API, so the call sequence is:
  *
  *   1. POST /gradio_api/upload            (multipart, field "files")
- *   2. POST /gradio_api/call/predict      {data: [image, video]}
- *   3. GET  /gradio_api/call/predict/{id} (SSE: progress… complete|error)
+ *   2. POST /api/probe                    {path} -> fps/frames (time estimate)
+ *   3. POST /gradio_api/call/predict      {data: [image, video, quality, sampling, job_id]}
+ *   4. GET  /api/job/{job_id}             (polled: live progress + final payload)
+ *   5. GET  /gradio_api/file={path}       (fetched with the password header,
+ *                                          because a <video> tag cannot send one)
+ *
+ * Password: when the server was started with the `security` secret set, every
+ * API call must carry it as the X-FaceSwap-Token header. The UI asks once per
+ * browser session (sessionStorage) and re-asks whenever a call returns 401.
+ *
+ * Resume: the job_id is saved in localStorage. Closing the tab mid-swap and
+ * coming back re-attaches to the same server-side job and keeps showing its
+ * progress (unless the 6-hour server has rotated in the meantime).
  */
 
 const CONFIG_URL = "./backend.json";
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 90 * 1024 * 1024;
+const MAX_FRAMES_UI = 3600;
 const IMAGE_EXT = ["jpg", "jpeg", "png", "webp"];
 const VIDEO_EXT = ["mp4", "avi", "mov"];
+const TOKEN_KEY = "faceswap-token";
+const JOB_KEY = "faceswap-active-job-v1";
+const SERVER_WINDOW_MS = 359 * 60 * 1000; // workflow publishes expires = start + 359 min
+// Rough per-frame cost on the 4-core runner (same numbers the UI has always shown).
+const PER_FRAME_S = { Best: 1.0, Balanced: 0.4, Fastest: 0.25 };
+const STEP_MAP = { "All frames": 1, "Every 2nd frame": 2, "Every 3rd frame": 3 };
 
 const swapButton = document.querySelector("#swap");
 const clearButton = document.querySelector("#clear");
@@ -26,6 +44,7 @@ const imagePicker = document.querySelector("#image-picker");
 const videoPicker = document.querySelector("#video-picker");
 const imagePreview = document.querySelector("#image-preview");
 const videoPreview = document.querySelector("#video-preview");
+const videoEstimate = document.querySelector("#video-estimate");
 const emptyState = document.querySelector("#empty-state");
 const loadingState = document.querySelector("#loading-state");
 const loadingText = document.querySelector("#loading-text");
@@ -39,11 +58,41 @@ const resultLatency = document.querySelector("#result-latency");
 const downloadLink = document.querySelector("#download");
 const backendStatus = document.querySelector("#backend-status");
 const backendStatusText = document.querySelector("#backend-status-text");
+const serverWindow = document.querySelector("#server-window");
+const serverWindowCount = document.querySelector("#server-window-count");
+const serverWindowFill = document.querySelector("#server-window-fill");
+const gate = document.querySelector("#gate");
+const gateForm = document.querySelector("#gate-form");
+const gatePassword = document.querySelector("#gate-password");
+const gateError = document.querySelector("#gate-error");
 
 let imageFile = null;
 let videoFile = null;
 let elapsedTimer = null;
+let windowTimer = null;
 let lastProgressPaint = 0;
+let lastBackend = null;
+let lastResultUrl = null;
+let pollGeneration = 0;
+let pollMetaText = "";
+let videoMeta = {}; // from the browser <video> element: {durationS, width, height}
+let probeMeta = null; // exact {fps, frames, duration_s, ...} from the server probe
+let passwordRequired = false;
+let accessToken = sessionGet(TOKEN_KEY);
+let serverExpiresAt = null;
+
+function sessionGet(key) {
+  try { return sessionStorage.getItem(key) || ""; } catch (_) { return ""; }
+}
+function sessionSet(key, value) {
+  try { if (value) sessionStorage.setItem(key, value); else sessionStorage.removeItem(key); } catch (_) { /* private mode */ }
+}
+function localGet(key) {
+  try { return localStorage.getItem(key) || ""; } catch (_) { return ""; }
+}
+function localSet(key, value) {
+  try { if (value) localStorage.setItem(key, value); else localStorage.removeItem(key); } catch (_) { /* private mode */ }
+}
 
 function extOf(file) {
   return String(file?.name || "").split(".").pop().toLowerCase();
@@ -55,9 +104,45 @@ function fmtBytes(bytes) {
 }
 
 function fmtClock(seconds) {
-  const s = Math.max(0, Math.floor(seconds));
+  const s = Math.max(0, Math.floor(seconds || 0));
   return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
+
+function fmtHMS(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function fmtDuration(seconds) {
+  const s = Math.max(0, Math.round(seconds || 0));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  const h = Math.floor(s / 3600);
+  const m = Math.round((s % 3600) / 60);
+  return m ? `${h} h ${m} min` : `${h} h`;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function unauthorizedError() {
+  const error = new Error("unauthorized");
+  error.status = 401;
+  error.isUnauthorized = true;
+  return error;
+}
+
+function authHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (accessToken) headers["X-FaceSwap-Token"] = accessToken;
+  return headers;
+}
+
+/* ------------------------------------------------------------------ backend */
 
 async function getBackend({ quiet = false } = {}) {
   const setStatus = (mode, text) => {
@@ -90,10 +175,114 @@ async function getBackend({ quiet = false } = {}) {
     return null;
   }
 
+  serverExpiresAt = expiresAt;
+  startServerWindow(expiresAt);
   const minutesLeft = Math.round((expiresAt - Date.now()) / 60000);
   setStatus("online", `Temporary backend online · restarts every 6 h · expires in ${minutesLeft} min`);
   return config.backend_url.replace(/\/+$/, "");
 }
+
+function startServerWindow(expiresAt) {
+  if (windowTimer) clearInterval(windowTimer);
+  serverWindow.hidden = false;
+  const tick = () => {
+    const now = Date.now();
+    const remaining = expiresAt - now;
+    const startedAt = expiresAt - SERVER_WINDOW_MS;
+    const elapsed = Math.min(SERVER_WINDOW_MS, Math.max(0, now - startedAt));
+    serverWindowCount.textContent = remaining > 0 ? `ends in ${fmtHMS(remaining)}` : "ending…";
+    serverWindowFill.style.width = `${((elapsed / SERVER_WINDOW_MS) * 100).toFixed(2)}%`;
+    serverWindowFill.style.background = remaining < 15 * 60 * 1000 ? "var(--danger)" : "";
+  };
+  tick();
+  windowTimer = setInterval(tick, 1000);
+}
+
+async function fetchServerStatus(base) {
+  try {
+    const response = await fetch(`${base}/api/deepfake-status`, { cache: "no-store" });
+    if (!response.ok) return null;
+    return await response.json();
+  } catch (_) {
+    return null;
+  }
+}
+
+/* true = password accepted, false = rejected, null = server unreachable */
+async function verifyToken(base, token) {
+  try {
+    const response = await fetch(`${base}/gradio_api/login_check`, {
+      headers: { "X-FaceSwap-Token": token },
+      cache: "no-store",
+    });
+    return response.ok;
+  } catch (_) {
+    return null;
+  }
+}
+
+/* ------------------------------------------------------------------ password gate */
+
+function showGate(message) {
+  gate.hidden = false;
+  if (message) {
+    gateError.textContent = message;
+    gateError.hidden = false;
+  }
+  setTimeout(() => gatePassword.focus(), 50);
+}
+
+function hideGate() {
+  gate.hidden = true;
+  gateError.hidden = true;
+  gateError.textContent = "";
+}
+
+function handleUnauthorized() {
+  accessToken = "";
+  sessionSet(TOKEN_KEY, "");
+  passwordRequired = true;
+  showGate("This server needs its access password — enter it to continue.");
+}
+
+gateForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const candidate = gatePassword.value;
+  if (!candidate) return;
+  gateError.hidden = true;
+
+  let base = lastBackend;
+  if (!base) {
+    try { base = await getBackend(); lastBackend = base; } catch (_) { base = null; }
+  }
+  if (!base) {
+    gateError.textContent = "The backend is not online yet — start the model-server workflow, then try again.";
+    gateError.hidden = false;
+    return;
+  }
+
+  const verdict = await verifyToken(base, candidate);
+  if (verdict === null) {
+    gateError.textContent = "Could not reach the temporary server. Check that its workflow is running, then try again.";
+    gateError.hidden = false;
+    return;
+  }
+  if (!verdict) {
+    gateError.textContent = "Incorrect password. Try again.";
+    gateError.hidden = false;
+    gatePassword.select();
+    return;
+  }
+
+  accessToken = candidate;
+  passwordRequired = true;
+  sessionSet(TOKEN_KEY, candidate);
+  gatePassword.value = "";
+  hideGate();
+  resumeActiveJob();
+});
+
+/* ------------------------------------------------------------------ progress UI */
 
 function setBusy(isBusy) {
   swapButton.disabled = isBusy;
@@ -122,11 +311,16 @@ function showError(message) {
 
 function startElapsedTimer() {
   stopElapsedTimer();
+  pollMetaText = "";
   const startedAt = performance.now();
-  loadingMeta.textContent = "elapsed 00:00 · this can take a few minutes — roughly 0.3–0.5 s per frame on the runner";
-  elapsedTimer = setInterval(() => {
-    loadingMeta.textContent = `elapsed ${fmtClock((performance.now() - startedAt) / 1000)} · this can take a few minutes — roughly 0.3–0.5 s per frame on the runner`;
-  }, 1000);
+  const render = () => {
+    const elapsed = fmtClock((performance.now() - startedAt) / 1000);
+    loadingMeta.textContent = pollMetaText
+      ? `elapsed ${elapsed} · ${pollMetaText}`
+      : `elapsed ${elapsed} · this can take a few minutes — roughly 0.3–0.5 s per frame on the runner`;
+  };
+  render();
+  elapsedTimer = setInterval(render, 1000);
 }
 
 function stopElapsedTimer() {
@@ -134,20 +328,137 @@ function stopElapsedTimer() {
   elapsedTimer = null;
 }
 
+/* ------------------------------------------------------------------ time estimate */
+
+function currentEstimate() {
+  const step = STEP_MAP[samplingSelect.value] || 1;
+  const perFrame = PER_FRAME_S[qualitySelect.value] || 0.4;
+  let frames = null;
+  let fps = null;
+  let durationS = null;
+  let assumed = false;
+
+  if (probeMeta && probeMeta.frames > 0) {
+    frames = probeMeta.frames;
+    fps = probeMeta.fps || null;
+    durationS = probeMeta.duration_s || null;
+  } else if (videoMeta.durationS) {
+    fps = 30;
+    frames = Math.round(videoMeta.durationS * fps);
+    durationS = videoMeta.durationS;
+    assumed = true;
+  }
+  if (!frames) return null;
+
+  const effective = Math.min(frames, MAX_FRAMES_UI);
+  return {
+    frames,
+    fps,
+    durationS,
+    assumed,
+    effective,
+    seconds: (effective * perFrame) / step,
+    capped: frames > MAX_FRAMES_UI,
+  };
+}
+
+function updateEstimate() {
+  const estimate = videoFile ? currentEstimate() : null;
+  if (!estimate) {
+    videoEstimate.hidden = true;
+    videoEstimate.textContent = "";
+    return;
+  }
+  const parts = [`≈ ${estimate.frames.toLocaleString()} frames`];
+  if (estimate.fps) parts.push(`@ ${Number(estimate.fps).toFixed(estimate.fps % 1 ? 1 : 0)} fps`);
+  if (estimate.durationS) parts.push(fmtClock(estimate.durationS));
+  parts.push(`~${fmtDuration(estimate.seconds)} at ${qualitySelect.value}${samplingSelect.value !== "All frames" ? ` / ${samplingSelect.value}` : ""}`);
+  let text = `Estimated swap time: ${parts.join(" · ")}`;
+  if (estimate.assumed) text += " (fps assumed to be 30 until the upload is checked)";
+  if (estimate.capped) text += " · only the first 3,600 frames are processed";
+  text += " · plus model load on the first run of a fresh server";
+  videoEstimate.textContent = text;
+  videoEstimate.hidden = false;
+}
+
+qualitySelect.addEventListener("change", updateEstimate);
+samplingSelect.addEventListener("change", updateEstimate);
+videoPreview.addEventListener("loadedmetadata", () => {
+  videoMeta = {
+    durationS: Number.isFinite(videoPreview.duration) ? videoPreview.duration : null,
+    width: videoPreview.videoWidth || null,
+    height: videoPreview.videoHeight || null,
+  };
+  updateEstimate();
+});
+
+/* ------------------------------------------------------------------ saved job (resume) */
+
+function readSavedJob() {
+  try {
+    const raw = localGet(JOB_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveJob(jobId) {
+  localSet(JOB_KEY, JSON.stringify({
+    job_id: jobId,
+    quality: qualitySelect.value,
+    sampling: samplingSelect.value,
+    video_name: videoFile?.name || "",
+    saved_at: Date.now(),
+  }));
+}
+
+function clearSavedJob() {
+  localSet(JOB_KEY, "");
+}
+
+function newJobId() {
+  if (window.crypto?.randomUUID) return crypto.randomUUID();
+  return `job-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/* ------------------------------------------------------------------ API calls */
+
 function xhrUpload(url, formData, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", url);
+    if (accessToken) xhr.setRequestHeader("X-FaceSwap-Token", accessToken);
     xhr.responseType = "json";
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && onProgress) onProgress(event.loaded, event.total);
     };
     xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.response);
+      if (xhr.status === 401) reject(unauthorizedError());
+      else if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.response);
       else reject(new Error(`The backend rejected the upload (HTTP ${xhr.status}).`));
     };
     xhr.onerror = () => reject(new Error("Network error while uploading to the temporary server."));
     xhr.send(formData);
+  });
+}
+
+function xhrDownloadBlob(url, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", url);
+    if (accessToken) xhr.setRequestHeader("X-FaceSwap-Token", accessToken);
+    xhr.responseType = "blob";
+    xhr.onprogress = (event) => {
+      if (event.lengthComputable && onProgress) onProgress(event.loaded, event.total);
+    };
+    xhr.onload = () => {
+      if (xhr.status === 401) reject(unauthorizedError());
+      else if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.response);
+      else reject(new Error(`Could not fetch the finished video (HTTP ${xhr.status}).`));
+    };
+    xhr.onerror = () => reject(new Error("Network error while downloading the finished video."));
+    xhr.send();
   });
 }
 
@@ -168,9 +479,21 @@ async function uploadFiles(base) {
   return paths;
 }
 
-async function startJob(base, paths) {
+async function probeVideo(base, videoPath) {
+  const response = await fetch(`${base}/api/probe`, {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ path: videoPath }),
+    cache: "no-store",
+  });
+  if (response.status === 401) throw unauthorizedError();
+  if (!response.ok) return null;
+  return response.json();
+}
+
+async function startJob(base, paths, jobId) {
   // gr.Image accepts a bare FileData; gr.Video wraps it as {video: FileData}
-  // in Gradio 5's API schema.
+  // in Gradio 5's API schema. The 5th value is our resumable job id.
   const data = [
     {
       path: paths[0],
@@ -188,12 +511,14 @@ async function startJob(base, paths) {
     },
     qualitySelect.value,
     samplingSelect.value,
+    jobId,
   ];
   const response = await fetch(`${base}/gradio_api/call/predict`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ data }),
   });
+  if (response.status === 401) throw unauthorizedError();
   if (!response.ok) {
     throw new Error(`The Actions backend could not start the swap (HTTP ${response.status}).`);
   }
@@ -202,75 +527,94 @@ async function startJob(base, paths) {
   return eventId;
 }
 
-async function streamJob(base, eventId, onProgress) {
-  const response = await fetch(`${base}/gradio_api/call/predict/${encodeURIComponent(eventId)}`, {
-    headers: { Accept: "text/event-stream" },
-  });
-  if (!response.ok || !response.body) {
-    throw new Error(`The Actions backend lost the job stream (HTTP ${response.status}).`);
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  const handleBlock = (block) => {
-    if (!block.trim()) return null;
-    const lines = block.split(/\r?\n/);
-    let event = "message";
-    const dataLines = [];
-    for (const line of lines) {
-      if (line.startsWith("event:")) event = line.slice(6).trim();
-      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
-    }
-    if (!dataLines.length) return null;
-    let payload;
-    try {
-      payload = JSON.parse(dataLines.join("\n"));
-    } catch (_) {
-      payload = dataLines.join("\n");
-    }
-    if (event === "error") {
-      const message = typeof payload === "string" ? payload : payload?.message;
-      throw new Error(message || "The swap failed on the temporary server.");
-    }
-    if (event === "complete") return payload;
-    if (event === "progress") onProgress(payload);
-    return null;
-  };
-
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (value) buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split(/\r?\n\r?\n/);
-    buffer = parts.pop();
-    for (const block of parts) {
-      const result = handleBlock(block);
-      if (result) return result;
-    }
-    if (done) {
-      const result = handleBlock(buffer);
-      if (result) return result;
-      throw new Error("The model response ended before a result was returned. Please try again.");
-    }
-  }
+function jobLostError() {
+  const error = new Error("That job is no longer on the server — the temporary server likely restarted (it rotates every 6 hours). Please upload your files again and start fresh.");
+  error.isJobLost = true;
+  return error;
 }
 
-function renderResult(outputs, elapsedMs) {
-  const values = Array.isArray(outputs) ? outputs : [outputs];
-  const videoOutput = values.find(
-    (value) => value && typeof value === "object" && (value.url || value.path),
-  );
-  const status = values.find(
-    (value) => value && typeof value === "object" && value.kind === "face-swap-status",
-  );
-  if (!videoOutput) throw new Error("The backend returned no video. Restart the workflow and try again.");
+/* Poll /api/job/{id} until done/error. A fresh job may 404 briefly while it
+ * sits in Gradio's queue behind another swap; a resumed job 404s immediately
+ * if the server rotated while the tab was away. */
+function pollJob(base, jobId, { resumed = false } = {}) {
+  const generation = ++pollGeneration;
+  return (async () => {
+    let failures = 0;
+    let notFoundSince = null;
 
-  const base = lastBackend || "";
-  resultVideo.src = videoOutput.url || `${base}/gradio_api/file=${videoOutput.path}`;
-  downloadLink.href = resultVideo.src;
-  resultLatency.textContent =
-    typeof status?.process_s === "number" ? `${status.process_s} s on the runner` : `${Math.round(elapsedMs / 1000)} s round trip`;
+    for (;;) {
+      if (generation !== pollGeneration) throw new Error("__cancelled__");
+
+      try {
+        const response = await fetch(`${base}/api/job/${encodeURIComponent(jobId)}`, {
+          headers: authHeaders(),
+          cache: "no-store",
+        });
+        if (response.status === 401) throw unauthorizedError();
+
+        if (response.status === 404) {
+          if (resumed) throw jobLostError();
+          if (!notFoundSince) notFoundSince = Date.now();
+          if (Date.now() - notFoundSince > 30 * 60 * 1000) throw jobLostError();
+          pollMetaText = "queued — waiting for the runner";
+          setProgress(0.25, "Queued on the runner — waiting for it to start…");
+        } else if (!response.ok) {
+          throw new Error(`Job status check failed (HTTP ${response.status}).`);
+        } else {
+          failures = 0;
+          notFoundSince = null;
+          const job = await response.json();
+
+          if (job.status === "done") {
+            setProgress(1, "Complete — preparing your video…");
+            return job;
+          }
+          if (job.status === "error") {
+            const error = new Error(job.error || "The swap failed on the temporary server.");
+            error.isJobError = true;
+            throw error;
+          }
+
+          const fraction = typeof job.progress === "number" ? job.progress : 0;
+          const pct = Math.round(fraction * 100);
+          const frameText = job.frames_done != null && job.frames_total
+            ? ` — frame ${job.frames_done} / ${job.frames_total}`
+            : "";
+          setProgress(0.25 + fraction * 0.75, `Swapping faces${frameText} (${pct}%)`);
+
+          if (job.started_at && fraction > 0.03) {
+            const elapsedJobS = Date.now() / 1000 - job.started_at;
+            const remainingS = (elapsedJobS * (1 - fraction)) / fraction;
+            pollMetaText = `~${fmtDuration(remainingS)} left`;
+          } else {
+            const estimate = currentEstimate();
+            pollMetaText = estimate ? `estimated total ~${fmtDuration(estimate.seconds)}` : "";
+          }
+        }
+      } catch (error) {
+        if (error?.isUnauthorized || error?.isJobLost || error?.isJobError || error?.message === "__cancelled__") {
+          throw error;
+        }
+        failures += 1;
+        if (failures >= 10) {
+          throw new Error("Lost connection to the temporary server while waiting. Your job may still finish there — reload this page in a bit and it will pick the progress back up.");
+        }
+        pollMetaText = "connection hiccup — retrying…";
+      }
+
+      await sleep(2000);
+    }
+  })();
+}
+
+/* ------------------------------------------------------------------ result */
+
+function renderResult(status, videoUrl) {
+  if (lastResultUrl && lastResultUrl !== videoUrl) URL.revokeObjectURL(lastResultUrl);
+  lastResultUrl = videoUrl;
+  resultVideo.src = videoUrl;
+  downloadLink.href = videoUrl;
+  resultLatency.textContent = typeof status?.process_s === "number" ? `${status.process_s} s on the runner` : "";
 
   const pills = [];
   if (status) {
@@ -297,7 +641,70 @@ function renderResult(outputs, elapsedMs) {
   setBusy(false);
 }
 
-let lastBackend = null;
+async function finishJob(job, base) {
+  stopElapsedTimer();
+  const fileUrl = job.video_path
+    ? (String(job.video_path).startsWith("http") ? job.video_path : `${base}/gradio_api/file=${job.video_path}`)
+    : null;
+  if (!fileUrl) throw new Error("The backend finished without returning a video path.");
+
+  setProgress(0.99, "Downloading your finished video…");
+  const blob = await xhrDownloadBlob(fileUrl, (loaded, total) => {
+    setProgress(0.99, `Downloading your finished video… ${fmtBytes(loaded)}${total ? ` of ${fmtBytes(total)}` : ""}`);
+  });
+  const objectUrl = URL.createObjectURL(blob);
+  clearSavedJob();
+  renderResult(job.payload || null, objectUrl);
+}
+
+/* Shared failure path for the swap button and for a resumed job. */
+function handleJobFailure(error) {
+  stopElapsedTimer();
+  if (error?.message === "__cancelled__") return;
+  pollGeneration += 1;
+
+  if (error?.isUnauthorized) {
+    loadingState.hidden = true;
+    emptyState.hidden = false;
+    setBusy(false);
+    handleUnauthorized();
+    return;
+  }
+  if (error?.isJobLost || error?.isJobError) clearSavedJob();
+
+  let message = error?.message || "Something went wrong while contacting the model.";
+  if (!error?.isJobLost && !error?.isJobError && readSavedJob()) {
+    message += " Your job may still be running on the server — reload this page later and it will resume showing its progress.";
+  }
+  showError(message);
+}
+
+/* ------------------------------------------------------------------ resume on load */
+
+async function resumeActiveJob() {
+  const saved = readSavedJob();
+  if (!saved?.job_id || !lastBackend) return;
+  if (passwordRequired && !accessToken) return; // gate first; submit handler re-calls this
+
+  emptyState.hidden = true;
+  errorState.hidden = true;
+  resultState.hidden = true;
+  loadingState.hidden = false;
+  setBusy(true);
+  resetProgress();
+  startElapsedTimer();
+  const label = [saved.quality, saved.sampling].filter(Boolean).join(" / ");
+  setProgress(0.25, `Resuming your previous swap${label ? ` (${label})` : ""}…`);
+
+  try {
+    const job = await pollJob(lastBackend, saved.job_id, { resumed: true });
+    await finishJob(job, lastBackend);
+  } catch (error) {
+    handleJobFailure(error);
+  }
+}
+
+/* ------------------------------------------------------------------ swap button */
 
 swapButton.addEventListener("click", async () => {
   errorState.textContent = "";
@@ -317,6 +724,7 @@ swapButton.addEventListener("click", async () => {
     return;
   }
 
+  pollGeneration += 1; // stop any resumed polling loop
   setBusy(true);
   emptyState.hidden = true;
   loadingState.hidden = false;
@@ -327,35 +735,57 @@ swapButton.addEventListener("click", async () => {
   try {
     const base = await getBackend();
     lastBackend = base;
+
+    if (passwordRequired && !accessToken) {
+      stopElapsedTimer();
+      loadingState.hidden = true;
+      emptyState.hidden = false;
+      setBusy(false);
+      showGate("Enter the server password to start a swap.");
+      return;
+    }
+
     const paths = await uploadFiles(base);
-    setProgress(0.3, "Job accepted — waiting for the first frames…");
-    const eventId = await startJob(base, paths);
-    const outputs = await streamJob(base, eventId, (payload) => {
-      const now = performance.now();
-      if (now - lastProgressPaint < 300) return;
-      lastProgressPaint = now;
-      let fraction = null;
-      if (typeof payload?.progress === "number") fraction = payload.progress;
-      else if (payload?.length) fraction = (Number(payload.index) || 0) / payload.length;
-      if (fraction !== null) {
-        setProgress(0.3 + fraction * 0.7, payload?.desc || "Swapping faces…");
-      }
-    });
-    stopElapsedTimer();
-    renderResult(outputs, 0);
+
+    // Exact duration/fps/frames from the uploaded file -> estimate line.
+    try {
+      probeMeta = await probeVideo(base, paths[1]);
+      if (probeMeta) updateEstimate();
+    } catch (error) {
+      if (error?.isUnauthorized) throw error;
+      probeMeta = null;
+    }
+
+    const estimate = currentEstimate();
+    pollMetaText = estimate ? `estimated total ~${fmtDuration(estimate.seconds)}` : "";
+    setProgress(0.3, "Starting the swap on the runner…");
+
+    const jobId = newJobId();
+    saveJob(jobId);
+    await startJob(base, paths, jobId);
+
+    const job = await pollJob(base, jobId);
+    await finishJob(job, base);
   } catch (error) {
-    stopElapsedTimer();
-    showError(error?.message || "Something went wrong while contacting the model.");
+    handleJobFailure(error);
   }
 });
 
+/* ------------------------------------------------------------------ pickers & clear */
+
 function clearAll() {
+  pollGeneration += 1;
+  clearSavedJob();
+  stopElapsedTimer();
   imageFile = null;
   videoFile = null;
+  videoMeta = {};
+  probeMeta = null;
   imageInput.value = "";
   videoInput.value = "";
   qualitySelect.value = "Balanced";
   samplingSelect.value = "All frames";
+  updateEstimate();
   imagePicker.classList.remove("has-file");
   videoPicker.classList.remove("has-file");
   imagePicker.querySelector('[data-for="image"].picker-empty').hidden = false;
@@ -436,8 +866,41 @@ wirePicker(
   "video",
   (file) => {
     videoFile = file;
+    videoMeta = {};
+    probeMeta = null;
+    updateEstimate();
     videoPreview.src = URL.createObjectURL(file);
   },
 );
 
-getBackend({ quiet: true });
+/* ------------------------------------------------------------------ boot */
+
+async function init() {
+  try {
+    const base = await getBackend({ quiet: true });
+    if (!base) return;
+    lastBackend = base;
+
+    const status = await fetchServerStatus(base);
+    if (status && typeof status.password_required === "boolean") {
+      passwordRequired = status.password_required;
+    }
+
+    if (passwordRequired) {
+      if (accessToken && (await verifyToken(base, accessToken)) === true) {
+        hideGate();
+      } else {
+        accessToken = "";
+        sessionSet(TOKEN_KEY, "");
+        showGate();
+        return; // resumeActiveJob runs after a successful unlock
+      }
+    }
+
+    await resumeActiveJob();
+  } catch (_) {
+    /* quiet boot: status pill already explains an offline backend */
+  }
+}
+
+init();

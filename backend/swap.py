@@ -333,7 +333,14 @@ def swap_video(
         every = max(1, int(det_every)) if det_every else DET_EVERY
     out_fps = max(1.0, fps / step)
 
-    workdir = Path(workdir or tempfile.mkdtemp(prefix="swap-"))
+    if not workdir:
+        # Dedicated results folder: app.py passes it as a Gradio allowed_path
+        # so the (password-gated) file endpoint can serve finished videos to
+        # the Pages UI. Bare /tmp/swap-* dirs are refused by that endpoint.
+        results_root = Path(os.environ.get("SWAP_OUTPUT_DIR", "/tmp/swap-outputs"))
+        results_root.mkdir(parents=True, exist_ok=True)
+        workdir = tempfile.mkdtemp(prefix="swap-", dir=str(results_root))
+    workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     raw_path = workdir / "swapped_raw.mp4"
     out = cv2.VideoWriter(str(raw_path), cv2.VideoWriter_fourcc(*"mp4v"), out_fps, (width, height))
