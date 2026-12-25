@@ -490,6 +490,41 @@ body.locked .page { display: none !important; }
   padding: 8px 12px;
 }
 
+/* Session job history (all swaps on this 6-hour server) */
+.history-state {
+  margin-top: 22px;
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+#history-count { color: #9a9e98; font-size: 11px; font-variant-numeric: tabular-nums; }
+.job-history { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+.history-empty { color: #9aa1ab; font-size: 12px; margin: 2px 0 6px; }
+.job-item {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #fcfcfd;
+}
+.job-item.featured { border-color: #9aa6b5; background: var(--accent-soft); }
+.job-item-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.job-name { font-size: 12.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-status { font-size: 11px; font-weight: 700; white-space: nowrap; color: var(--accent); }
+.job-status.done { color: var(--ok); }
+.job-status.error, .job-status.cancelled { color: var(--danger); }
+.job-meta { font-size: 11px; color: #9aa1ab; margin-top: 2px; }
+.job-mini-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  overflow: hidden;
+  margin-top: 8px;
+}
+.job-mini-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width 0.4s ease; }
+.job-actions { display: flex; gap: 8px; margin-top: 9px; flex-wrap: wrap; }
+.job-btn { min-height: 30px; padding: 4px 12px; font-size: 11.5px; }
+.history-actions { display: flex; flex-direction: column; gap: 8px; }
+.history-actions .button { align-self: flex-start; }
+
 .page-footer {
   margin-top: 34px;
   padding-top: 16px;

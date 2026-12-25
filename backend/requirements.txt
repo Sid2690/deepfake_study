@@ -16,5 +16,8 @@ opencv-python-headless==4.10.0.84
 onnxruntime==1.19.2
 insightface==0.7.3
 gradio>=5.9,<6
+# Bundled static ffmpeg: the runner has no system ffmpeg, and the result
+# re-encode (H.264 for browser playback + original-audio mux) needs one.
+imageio-ffmpeg>=0.5
 huggingface_hub>=0.26
 requests>=2.31

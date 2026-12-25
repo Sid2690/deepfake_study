@@ -239,13 +239,42 @@ class _FaceTracker:
         return out
 
 
-def _reencode(raw_video: Path, original_video: Path, workdir: Path):
-    """Re-encode the raw result to H.264 MP4, keeping the source audio if possible.
+def _ffmpeg_exe():
+    """System ffmpeg if present, else the static binary bundled with imageio-ffmpeg."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
 
-    Returns (path, encoder_note). Falls back to the raw MPEG-4 Part 2 file when
-    ffmpeg is unavailable — browsers will not play that variant, the UI says so.
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _has_audio(ffmpeg: str, video_path: Path) -> bool:
+    """True when the source file carries at least one audio stream."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-i", str(video_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        return "Audio:" in proc.stderr
+    except Exception:
+        return False
+
+
+def _reencode(raw_video: Path, original_video: Path, workdir: Path):
+    """Re-encode the raw result to browser-playable H.264 MP4, muxing the
+    original video's audio track (as AAC) onto the swapped frames.
+
+    Returns (path, encoder_note). Falls back to the raw MPEG-4 Part 2 file
+    only when no ffmpeg is available at all — browsers will not play that
+    variant, and the UI says so. (That fallback is how a silent,
+    unplayable result shipped before: the runner has no system ffmpeg.
+    imageio-ffmpeg in requirements now guarantees a bundled binary.)
     """
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = _ffmpeg_exe()
     final_path = workdir / "swapped_h264.mp4"
     if not ffmpeg:
         return raw_video, "mpeg4-part2 (ffmpeg unavailable — may not play in-browser)"
@@ -260,18 +289,23 @@ def _reencode(raw_video: Path, original_video: Path, workdir: Path):
         "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
         "-movflags", "+faststart",
     ]
-    attempts = [
-        base + ["-map", "1:a?", "-c:a", "aac", "-b:a", "160k", "-shortest", str(final_path)],
-        base + [str(final_path)],  # audio copy failed or not wanted
-    ]
-    for command in attempts:
+    has_audio = _has_audio(ffmpeg, original_video)
+    attempts = []
+    if has_audio:
+        attempts.append(
+            (base + ["-map", "1:a:0", "-c:a", "aac", "-b:a", "160k", "-shortest", str(final_path)], True)
+        )
+    attempts.append((base + [str(final_path)], False))  # silent fallback
+    for command, with_audio in attempts:
         try:
-            subprocess.run(command, check=True, capture_output=True)
+            subprocess.run(command, check=True, capture_output=True, timeout=3600)
             if final_path.is_file() and final_path.stat().st_size > 0:
-                kept_audio = "1:a?" in command
-                return final_path, "h264 + aac (audio kept)" if kept_audio else "h264 (silent)"
+                return final_path, "h264 + aac (audio kept)" if with_audio else "h264 (silent)"
         except subprocess.CalledProcessError as exc:
-            print(f"ffmpeg attempt failed: {exc.stderr[-400:] if exc.stderr else exc}", flush=True)
+            tail = exc.stderr.decode(errors="ignore")[-400:] if isinstance(exc.stderr, bytes) else str(exc.stderr or "")[-400:]
+            print(f"ffmpeg attempt failed: {tail}", flush=True)
+        except Exception as exc:  # timeout etc. — try the next rung
+            print(f"ffmpeg attempt failed: {exc}", flush=True)
     return raw_video, "mpeg4-part2 (ffmpeg failed — may not play in-browser)"
 
 

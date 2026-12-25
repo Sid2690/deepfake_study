@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f7f8fa">
   <meta name="description" content="Swap a face onto a short video with InsightFace inswapper_128 — a synthetic-media study deployment.">
   <title>Deepfake Study — Face Swap</title>
-  <link rel="stylesheet" href="./styles.css?v=swap-5">
+  <link rel="stylesheet" href="./styles.css?v=swap-6">
 </head>
 <body class="locked">
   <div id="gate" class="gate">
@@ -109,7 +109,14 @@
               <option value="Every 3rd frame">Every 3rd frame — 3× faster</option>
             </select>
           </label>
-          <p class="tuning-hint">Rough per-frame cost on the runner: Best ≈ 1 s · Balanced ≈ 0.3–0.5 s · Fastest ≈ 0.2–0.3 s — then divide by the sampling step. Sampling lowers output fps but keeps the duration.</p>
+          <label class="tuning-row">
+            <span>Processing mode</span>
+            <select id="concurrency">
+              <option value="1" selected>One at a time — recommended (4-core server)</option>
+              <option value="2">Two at once — parallel (each job slower)</option>
+            </select>
+          </label>
+          <p class="tuning-hint">Rough per-frame cost on the runner: Best ≈ 1 s · Balanced ≈ 0.3–0.5 s · Fastest ≈ 0.2–0.3 s — then divide by the sampling step. Sampling lowers output fps but keeps the duration. Jobs queue on the server; the estimate below accounts for jobs ahead of yours when several are queued.</p>
         </fieldset>
         <p class="privacy-note">Files go straight to a temporary Actions runner, are processed there, and are discarded when the 6-hour rotation ends. Nothing is stored long-term.</p>
       </div>
@@ -125,6 +132,7 @@
           <span id="loading-text">Uploading files…</span>
           <div class="progress-track" aria-hidden="true"><div id="progress-fill" class="progress-fill"></div></div>
           <span id="loading-meta">this can take a few minutes — roughly 0.3–0.5 s per frame on the runner</span>
+          <button id="cancel-job" class="button button-secondary" type="button" hidden>Cancel this job</button>
         </div>
         <div id="error-state" class="error-state" role="alert" hidden></div>
         <div id="result-state" hidden>
@@ -142,6 +150,20 @@
             <span class="download-hint">If the button opens the video in a new tab instead of saving it, use right-click → Save as…</span>
           </div>
         </div>
+
+        <div id="history-state" class="history-state">
+          <div class="result-top">
+            <span class="result-kicker">This server session · all jobs (6 h)</span>
+            <span id="history-count"></span>
+          </div>
+          <div id="job-history" class="job-history">
+            <p class="history-empty">No swaps yet on this server. Finished videos stay here — downloadable any time until the server rotates.</p>
+          </div>
+          <div class="history-actions">
+            <button id="clear-featured" class="button button-secondary" type="button">Clear featured result</button>
+            <span class="download-hint">“Featured” is the last-made swap shown automatically after every login, on any device. Clearing unpins it only — nothing is deleted.</span>
+          </div>
+        </div>
       </section>
     </section>
 
@@ -149,6 +171,6 @@
       <span>Study deployment of the InsightFace video face swap · buffalo_l detection + inswapper_128 on CPU · temporary Actions backend behind a Cloudflare tunnel</span>
     </footer>
   </main>
-  <script src="./app.js?v=swap-6" defer></script>
+  <script src="./app.js?v=swap-7" defer></script>
 </body>
 </html>
