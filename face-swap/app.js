@@ -167,18 +167,28 @@ async function uploadFiles(base) {
 }
 
 async function startJob(base, paths) {
-  const fileRef = (path, file) => ({
-    path,
-    meta: { _type: "gradio.FileData" },
-    orig_name: file.name,
-    size: file.size,
-  });
+  // gr.Image accepts a bare FileData; gr.Video wraps it as {video: FileData}
+  // in Gradio 5's API schema.
+  const data = [
+    {
+      path: paths[0],
+      meta: { _type: "gradio.FileData" },
+      orig_name: imageFile.name,
+      size: imageFile.size,
+    },
+    {
+      video: {
+        path: paths[1],
+        meta: { _type: "gradio.FileData" },
+        orig_name: videoFile.name,
+        size: videoFile.size,
+      },
+    },
+  ];
   const response = await fetch(`${base}/gradio_api/call/predict`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      data: [fileRef(paths[0], imageFile), fileRef(paths[1], videoFile)],
-    }),
+    body: JSON.stringify({ data }),
   });
   if (!response.ok) {
     throw new Error(`The Actions backend could not start the swap (HTTP ${response.status}).`);
