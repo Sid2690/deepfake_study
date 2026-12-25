@@ -224,6 +224,7 @@ async function verifyToken(base, token) {
 /* ------------------------------------------------------------------ password gate */
 
 function showGate(message) {
+  document.body.classList.add("locked"); // login window only; site stays hidden
   gate.hidden = false;
   if (message) {
     gateError.textContent = message;
@@ -236,6 +237,7 @@ function hideGate() {
   gate.hidden = true;
   gateError.hidden = true;
   gateError.textContent = "";
+  document.body.classList.remove("locked"); // logged in: reveal the site
 }
 
 function handleUnauthorized() {
@@ -878,7 +880,13 @@ wirePicker(
 async function init() {
   try {
     const base = await getBackend({ quiet: true });
-    if (!base) return;
+    if (!base) {
+      // No live server (offline/expired/not started): there is nothing to
+      // log in to — reveal the site so its status pill can explain that the
+      // workflow needs to be started.
+      hideGate();
+      return;
+    }
     lastBackend = base;
 
     const status = await fetchServerStatus(base);
@@ -892,14 +900,18 @@ async function init() {
       } else {
         accessToken = "";
         sessionSet(TOKEN_KEY, "");
-        showGate();
-        return; // resumeActiveJob runs after a successful unlock
+        showGate(); // stay on the login window; body keeps .locked
+        return; // resumeActiveJob runs after a successful login
       }
+    } else {
+      // Server has no password set (or is a pre-gate backend): go straight in.
+      hideGate();
     }
 
     await resumeActiveJob();
   } catch (_) {
-    /* quiet boot: status pill already explains an offline backend */
+    // Quiet boot failure: don't leave the visitor stuck on the login window.
+    hideGate();
   }
 }
 

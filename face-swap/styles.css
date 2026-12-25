@@ -409,6 +409,12 @@ body {
 .result-actions .button { align-self: flex-start; }
 .download-hint { font-size: 11px; color: #9aa1ab; }
 
+/* Login first: while body.locked the actual site (.page) is not rendered
+ * at all — only the login window shows. JS removes .locked after a
+ * successful password check (or immediately when the server has no
+ * password set / is offline, so its status message stays visible). */
+body.locked .page { display: none !important; }
+
 /* Password gate overlay */
 .gate {
   position: fixed;

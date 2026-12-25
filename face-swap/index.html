@@ -6,17 +6,17 @@
   <meta name="theme-color" content="#f7f8fa">
   <meta name="description" content="Swap a face onto a short video with InsightFace inswapper_128 — a synthetic-media study deployment.">
   <title>Deepfake Study — Face Swap</title>
-  <link rel="stylesheet" href="./styles.css?v=swap-4">
+  <link rel="stylesheet" href="./styles.css?v=swap-5">
 </head>
-<body>
-  <div id="gate" class="gate" hidden>
+<body class="locked">
+  <div id="gate" class="gate">
     <div class="gate-card">
       <span class="wordmark-icon">D</span>
-      <h1>This server is password protected</h1>
-      <p>Enter the access password to use the face swap. It is not stored after you close the tab.</p>
+      <h1>Login required</h1>
+      <p>This face-swap server is private. Enter the server password to log in — the site appears only after login. The password is kept only for this tab session.</p>
       <form id="gate-form">
         <input id="gate-password" type="password" autocomplete="current-password" placeholder="Password" aria-label="Server password" required>
-        <button type="submit" class="button button-primary">Unlock</button>
+        <button type="submit" class="button button-primary">Login</button>
       </form>
       <p id="gate-error" class="gate-error" hidden></p>
     </div>
@@ -149,6 +149,6 @@
       <span>Study deployment of the InsightFace video face swap · buffalo_l detection + inswapper_128 on CPU · temporary Actions backend behind a Cloudflare tunnel</span>
     </footer>
   </main>
-  <script src="./app.js?v=swap-4" defer></script>
+  <script src="./app.js?v=swap-5" defer></script>
 </body>
 </html>
