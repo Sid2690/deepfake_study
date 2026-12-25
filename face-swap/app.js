@@ -890,9 +890,17 @@ async function init() {
     lastBackend = base;
 
     const status = await fetchServerStatus(base);
-    if (status && typeof status.password_required === "boolean") {
-      passwordRequired = status.password_required;
+    if (!status || typeof status.password_required !== "boolean") {
+      // A backend is configured but its status check failed (server down
+      // mid-restart, tunnel not answering yet, or a pre-gate old backend).
+      // FAIL CLOSED: stay on the login window instead of opening the site.
+      // The login form verifies against the live server, so once the
+      // workflow finishes publishing, login works from here without a
+      // reload; its error message explains the server isn't answering yet.
+      showGate("The temporary server is not answering yet. If the model-server workflow is (re)starting, give it a minute, then try logging in again — the site only opens after login.");
+      return;
     }
+    passwordRequired = status.password_required;
 
     if (passwordRequired) {
       if (accessToken && (await verifyToken(base, accessToken)) === true) {
@@ -904,7 +912,8 @@ async function init() {
         return; // resumeActiveJob runs after a successful login
       }
     } else {
-      // Server has no password set (or is a pre-gate backend): go straight in.
+      // Server explicitly reports no password required (secret not set on
+      // the runner): go straight in, as designed for open deployments.
       hideGate();
     }
 
