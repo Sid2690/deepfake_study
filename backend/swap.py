@@ -24,13 +24,21 @@ import threading
 import time
 from pathlib import Path
 
+import cv2
+import numpy as np
+
 BACKEND_DIR = Path(__file__).resolve().parent
 ARTIFACTS = BACKEND_DIR / "artifacts"
 BUFFALO_DIR = ARTIFACTS / "models" / "buffalo_l"
 INSWAPPER_PATH = ARTIFACTS / "inswapper_128.onnx"
 
-DET_SIZE = (640, 640)
-MAX_FRAMES = int(os.environ.get("MAX_FRAMES", "600"))
+DET_SIZE = tuple(int(v) for v in os.environ.get("DET_SIZE", "640x640").split("x"))
+# Full detection runs every DET_EVERY-th frame; in between, landmarks are
+# propagated with sparse optical flow (faces barely move between adjacent
+# frames, and detection is the dominant per-frame cost on CPU). Set
+# DET_EVERY=1 to restore detect-every-frame behaviour.
+DET_EVERY = max(1, int(os.environ.get("DET_EVERY", "8")))
+MAX_FRAMES = int(os.environ.get("MAX_FRAMES", "3600"))
 MAX_VIDEO_BYTES = int(float(os.environ.get("MAX_VIDEO_MB", "90")) * 1024 * 1024)
 MAX_IMAGE_BYTES = int(float(os.environ.get("MAX_IMAGE_MB", "15")) * 1024 * 1024)
 
@@ -42,6 +50,38 @@ _SWAPPER = None
 
 class SwapInputError(ValueError):
     """Raised for invalid uploads — the API turns these into clean messages."""
+
+
+def _configure_onnxruntime_memory():
+    """Trim ONNX Runtime's memory appetite for small CPU boxes.
+
+    Disabling the CPU arena and the mem pattern keeps peak memory close to the
+    raw weight size (about 1.1 GB for buffalo_l + inswapper) instead of letting
+    the arena double it, so a 4 GB Actions runner or laptop can load the models.
+    The inference speed cost is a few percent.
+    """
+    try:
+        import onnxruntime as ort
+
+        if getattr(ort, "_deepfake_memory_patched", False):
+            return
+        original_init = ort.InferenceSession.__init__
+
+        def patched_init(self, *args, **kwargs):
+            if kwargs.get("sess_options") is None:
+                options = ort.SessionOptions()
+                options.enable_cpu_mem_arena = False
+                options.enable_mem_pattern = False
+                threads = int(os.environ.get("ORT_THREADS", "0") or 0)
+                options.intra_op_num_threads = threads if threads > 0 else max(1, min(os.cpu_count() or 2, 4))
+                options.inter_op_num_threads = 1
+                kwargs["sess_options"] = options
+            original_init(self, *args, **kwargs)
+
+        ort.InferenceSession.__init__ = patched_init
+        ort._deepfake_memory_patched = True
+    except Exception as exc:  # pragma: no cover
+        print(f"Could not apply the ONNX Runtime memory trim: {exc}", flush=True)
 
 
 def load_models():
@@ -57,6 +97,8 @@ def load_models():
         import cv2  # noqa: F401  (imported here so warm-up failures are logged, not fatal at import)
         import insightface
         from insightface.app import FaceAnalysis
+
+        _configure_onnxruntime_memory()
 
         detector = next(
             (BUFFALO_DIR / name for name in ("det_10.onnx", "det_10g.onnx") if (BUFFALO_DIR / name).is_file()),
@@ -95,6 +137,106 @@ def _largest_face(faces):
     if faces is None or len(faces) == 0:
         return None
     return max(faces, key=lambda face: float((face.bbox[2] - face.bbox[0]) * (face.bbox[3] - face.bbox[1])))
+
+
+class _FaceTracker:
+    """Reuse detections across frames with cheap optical-flow landmark propagation.
+
+    Full buffalo_l detection is the dominant per-frame cost on a CPU runner.
+    Between detections, each face's landmarks are translated by the median
+    sparse-LK flow of feature points sampled around that face, which costs a
+    few milliseconds instead of a few hundred. A fresh detection happens every
+    DET_EVERY frames (self-healing) and immediately whenever the flow looks
+    unreliable: too few tracked points, per-face drift beyond MAX_SHIFT, or
+    any tracking exception. Quality regresses at most one detection interval.
+    """
+
+    MAX_SHIFT = 80.0   # px per frame; beyond this the motion is too fast to trust
+    MIN_POINTS = 12    # tracked points needed per face to trust the median shift
+
+    def __init__(self, every: int):
+        self.every = max(1, int(every))
+        self.prev_gray = None
+        self.prev_pts = None
+        self.prev_assign = None
+        self._faces = []
+        self.age = 0
+
+    def update_detection(self, gray, faces) -> None:
+        self._faces = [
+            {
+                "bbox": np.asarray(f.bbox, dtype=np.float64).copy(),
+                "kps": np.asarray(f.kps, dtype=np.float64).copy(),
+                "det_score": float(f.det_score) if f.det_score is not None else 0.5,
+            }
+            for f in faces
+        ]
+        self.age = 0
+        self.prev_gray = gray
+        pts_list, assign = [], []
+        for i, fd in enumerate(self._faces):
+            x1, y1, x2, y2 = fd["bbox"]
+            pad = 0.15 * max(x2 - x1, y2 - y1)
+            rx0 = max(0, int(x1 - pad))
+            ry0 = max(0, int(y1 - pad))
+            rx1 = int(min(gray.shape[1] - 1, x2 + pad))
+            ry1 = int(min(gray.shape[0] - 1, y2 + pad))
+            roi = gray[ry0:ry1, rx0:rx1]
+            if roi.shape[0] < 12 or roi.shape[1] < 12:
+                continue
+            pts = cv2.goodFeaturesToTrack(roi, maxCorners=90, qualityLevel=0.08, minDistance=6, blockSize=7)
+            if pts is None:
+                continue
+            pts[:, 0, 0] += rx0
+            pts[:, 0, 1] += ry0
+            pts_list.append(pts)
+            assign.extend([i] * len(pts))
+        if pts_list:
+            self.prev_pts = np.vstack(pts_list).astype(np.float32)
+            self.prev_assign = np.asarray(assign, dtype=np.int32)
+        else:
+            self.prev_pts = None
+            self.prev_assign = None
+
+    def propagate(self, gray):
+        """Return Face-like dicts for the current frame, or None to force detection."""
+        if (
+            self.every <= 1
+            or self.prev_gray is None
+            or self.prev_pts is None
+            or self.prev_assign is None
+            or not self._faces
+        ):
+            return None
+        from insightface.app.common import Face
+
+        pts, state, _err = cv2.calcOpticalFlowPyrLK(self.prev_gray, gray, self.prev_pts, None)
+        good = state.ravel() == 1
+        if int(good.sum()) < self.MIN_POINTS:
+            return None
+
+        out = []
+        for i, fd in enumerate(self._faces):
+            sel = good & (self.prev_assign == i)
+            if int(sel.sum()) < self.MIN_POINTS:
+                return None
+            shift = np.median(pts[sel, 0] - self.prev_pts[sel, 0], axis=0)
+            if float(np.abs(shift).max()) > self.MAX_SHIFT:
+                return None
+            bbox = fd["bbox"] + np.concatenate([shift, shift])
+            kps = fd["kps"] + shift
+            face = Face(
+                bbox=bbox.astype(np.float32),
+                kps=kps.astype(np.float32),
+                det_score=np.float32(fd["det_score"]),
+            )
+            out.append(face)
+
+        self.prev_gray = gray
+        self.prev_pts = pts[good]
+        self.prev_assign = self.prev_assign[good]
+        self.age += 1
+        return out
 
 
 def _reencode(raw_video: Path, original_video: Path, workdir: Path):
@@ -185,15 +327,42 @@ def swap_video(
     started = time.perf_counter()
     processed = 0
     swapped_faces = 0
+    detections = 0
+    tracker = _FaceTracker(DET_EVERY)
     try:
         while True:
             ok, frame = cap.read()
             if not ok:
-                break
+                break  # Exit if the video is finished
+
+            # Detect fully only when the tracker says so; otherwise flow-
+            # propagate the last known landmarks (a few ms instead of ~300 ms).
+            faces = None
+            if DET_EVERY > 1:
+                try:
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    faces = tracker.propagate(gray)
+                    if faces is None or tracker.age >= DET_EVERY:
+                        faces = app.get(frame)
+                        tracker.update_detection(gray, faces)
+                        detections += 1
+                except Exception as exc:
+                    print(f"Face tracking fell back to full detection: {exc}", flush=True)
+                    faces = app.get(frame)
+                    detections += 1
+            else:
+                faces = app.get(frame)
+                detections += 1
+
+            # Create a copy of the frame for the result
             result = frame
-            for target_face in app.get(frame):
+
+            # Swap faces for each detected face in the video frame
+            for target_face in faces:
                 result = swapper.get(result, target_face, source_face, paste_back=True)
                 swapped_faces += 1
+
+            # Write the result frame to the output video
             out.write(result)
             processed += 1
             if progress_cb and frame_count:
@@ -219,6 +388,7 @@ def swap_video(
         "process_s": round(elapsed, 1),
         "input_mb": round(size_mb, 1),
         "encoder": encoder_note,
+        "detections": detections,
         "model": "inswapper_128 (buffalo_l detection + recognition, CPU)",
     }
     return payload, str(result_path)

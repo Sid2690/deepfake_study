@@ -71,7 +71,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          nohup env GRADIO_ANALYTICS_ENABLED=False python -u backend/app.py > /tmp/deepfake-study-gradio.log 2>&1 &
+          nohup env GRADIO_ANALYTICS_ENABLED=False MAX_FRAMES=3600 DET_EVERY=8 DET_SIZE=640x640 python -u backend/app.py > /tmp/deepfake-study-gradio.log 2>&1 &
           echo $! > /tmp/deepfake-study-gradio.pid
           for i in $(seq 1 120); do
             if curl -fsS http://127.0.0.1:7860/ >/dev/null; then

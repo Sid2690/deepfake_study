@@ -121,9 +121,9 @@ function showError(message) {
 function startElapsedTimer() {
   stopElapsedTimer();
   const startedAt = performance.now();
-  loadingMeta.textContent = "elapsed 00:00 · this can take a few minutes — roughly 1–2 s per frame on the runner";
+  loadingMeta.textContent = "elapsed 00:00 · this can take a few minutes — roughly 0.3–0.5 s per frame on the runner";
   elapsedTimer = setInterval(() => {
-    loadingMeta.textContent = `elapsed ${fmtClock((performance.now() - startedAt) / 1000)} · this can take a few minutes — roughly 1–2 s per frame on the runner`;
+    loadingMeta.textContent = `elapsed ${fmtClock((performance.now() - startedAt) / 1000)} · this can take a few minutes — roughly 0.3–0.5 s per frame on the runner`;
   }, 1000);
 }
 

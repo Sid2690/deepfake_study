@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f7f8fa">
   <meta name="description" content="Swap a face onto a short video with InsightFace inswapper_128 — a synthetic-media study deployment.">
   <title>Deepfake Study — Face Swap</title>
-  <link rel="stylesheet" href="./styles.css?v=swap-1">
+  <link rel="stylesheet" href="./styles.css?v=swap-2">
 </head>
 <body>
   <main class="page">
@@ -54,7 +54,7 @@
             </div>
             <strong>Target video</strong>
             <span>Short clip whose faces get swapped — audio is kept when possible</span>
-            <em>MP4 · AVI · MOV, up to 90 MB and 600 frames</em>
+            <em>MP4 · AVI · MOV, up to 90 MB and 3,600 frames (~2 min at 30 fps)</em>
           </div>
           <div class="picker-preview" data-for="video" hidden>
             <video id="video-preview" controls muted playsinline></video>
@@ -82,7 +82,7 @@
           <span class="spinner" aria-hidden="true"></span>
           <span id="loading-text">Uploading files…</span>
           <div class="progress-track" aria-hidden="true"><div id="progress-fill" class="progress-fill"></div></div>
-          <span id="loading-meta">this can take a few minutes — roughly 1–2 s per frame on the runner</span>
+          <span id="loading-meta">this can take a few minutes — roughly 0.3–0.5 s per frame on the runner</span>
         </div>
         <div id="error-state" class="error-state" role="alert" hidden></div>
         <div id="result-state" hidden>
@@ -107,6 +107,6 @@
       <span>Study deployment of the InsightFace video face swap · buffalo_l detection + inswapper_128 on CPU · temporary Actions backend behind a Cloudflare tunnel</span>
     </footer>
   </main>
-  <script src="./app.js?v=swap-1" defer></script>
+  <script src="./app.js?v=swap-2" defer></script>
 </body>
 </html>
