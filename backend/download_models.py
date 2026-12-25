@@ -67,34 +67,64 @@ def _stream_download(url: str, destination: Path, label: str) -> None:
         raise RuntimeError(f"{label}: download truncated ({done} of {total} bytes)")
 
 
+def _collect_buffalo_files() -> None:
+    """Normalise every known zip layout into BUFFALO_DIR.
+
+    The v0.7 release zip stores the .onnx files flat, so extractall(MODELS_DIR)
+    leaves them at models/*.onnx; other mirrors nest them under models/buffalo_l/
+    (which IS BUFFALO_DIR). Whatever the layout, make sure the required files
+    end up in BUFFALO_DIR.
+    """
+    BUFFALO_DIR.mkdir(parents=True, exist_ok=True)
+    if (BUFFALO_DIR / BUFFALO_RECOGNIZER).is_file():
+        return  # already in place (nested layout or a previous run)
+    flat = [item for item in MODELS_DIR.iterdir() if item.is_file() and item.suffix == ".onnx"]
+    for src in flat:
+        dst = BUFFALO_DIR / src.name
+        if not dst.is_file():
+            shutil.move(str(src), str(dst))
+
+
 def _fetch_buffalo() -> None:
-    missing = _buffalo_missing()
-    if not missing:
+    if not _buffalo_missing():
         print("Using cached buffalo_l pack in backend/artifacts/models/buffalo_l", flush=True)
         return
 
     zip_path = ARTIFACTS_DIR / "buffalo_l.zip"
-    if not zip_path.is_file() or zip_path.stat().st_size == 0:
-        print(f"Downloading buffalo_l pack from {BUFFALO_URL}", flush=True)
-        _stream_download(BUFFALO_URL, zip_path, "buffalo_l.zip")
+    last_error: Exception | None = None
+    # Two attempts: a download or extraction failure must never poison the
+    # Actions cache with a broken zip, so every failure deletes it first.
+    for attempt in (1, 2):
+        try:
+            if (
+                not zip_path.is_file()
+                or zip_path.stat().st_size == 0
+                or not zipfile.is_zipfile(zip_path)
+            ):
+                if zip_path.exists():
+                    zip_path.unlink()
+                print(f"Downloading buffalo_l pack from {BUFFALO_URL} (attempt {attempt})", flush=True)
+                _stream_download(BUFFALO_URL, zip_path, "buffalo_l.zip")
+                if not zipfile.is_zipfile(zip_path):
+                    raise RuntimeError("buffalo_l.zip is not a valid zip archive after download")
 
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path) as archive:
-        archive.extractall(MODELS_DIR)
+            MODELS_DIR.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(zip_path) as archive:
+                archive.extractall(MODELS_DIR)
+            _collect_buffalo_files()
 
-    # The zip usually contains a buffalo_l/ folder; some mirrors lay the
-    # files flat, so normalise both layouts into BUFFALO_DIR.
-    if not (MODELS_DIR / BUFFALO_RECOGNIZER).is_file() and not BUFFALO_DIR.is_dir():
-        BUFFALO_DIR.mkdir(parents=True, exist_ok=True)
-        for item in MODELS_DIR.iterdir():
-            if item.is_file() and item.suffix == ".onnx":
-                shutil.move(str(item), BUFFALO_DIR / item.name)
+            still_missing = _buffalo_missing()
+            if not still_missing:
+                zip_path.unlink(missing_ok=True)
+                print(f"buffalo_l pack ready in {BUFFALO_DIR}", flush=True)
+                return
+            raise RuntimeError(f"buffalo_l pack incomplete after extraction, missing: {still_missing}")
+        except Exception as exc:
+            last_error = exc
+            print(f"buffalo_l attempt {attempt} failed: {exc}", flush=True)
+            zip_path.unlink(missing_ok=True)
 
-    still_missing = _buffalo_missing()
-    if still_missing:
-        raise RuntimeError(f"buffalo_l pack did not extract correctly, missing: {still_missing}")
-    zip_path.unlink(missing_ok=True)
-    print(f"buffalo_l pack ready in {BUFFALO_DIR}", flush=True)
+    raise RuntimeError(f"buffalo_l pack could not be prepared: {last_error}")
 
 
 def _fetch_inswapper() -> None:

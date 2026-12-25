@@ -160,9 +160,16 @@ with gr.Blocks(title="Deepfake Study — Face Swap", css=CUSTOM_CSS, theme=gr.th
 
 
 if __name__ == "__main__":
+    # Load the models in the background so the HTTP port opens immediately —
+    # the workflow's readiness probe (and the tunnel) then succeed even while
+    # the 1.1 GB of weights are still loading. Requests that arrive early
+    # simply wait on the loader lock inside swap_video.
     if os.environ.get("SKIP_WARMUP", "") not in {"1", "true", "yes"}:
-        try:
-            warm_up()
-        except Exception as exc:  # keep the UI up even if the weights are missing
-            print(f"Warm-up failed: {exc}", flush=True)
+        def _warm():
+            try:
+                warm_up()
+            except Exception as exc:  # keep the UI up even if the weights are missing
+                print(f"Warm-up failed: {exc}", flush=True)
+
+        threading.Thread(target=_warm, name="model-warmup", daemon=True).start()
     demo.launch(server_name="0.0.0.0", server_port=7860, show_error=True)
