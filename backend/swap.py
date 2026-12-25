@@ -58,7 +58,11 @@ def load_models():
         import insightface
         from insightface.app import FaceAnalysis
 
-        if not (BUFFALO_DIR / "det_10.onnx").is_file():
+        detector = next(
+            (BUFFALO_DIR / name for name in ("det_10.onnx", "det_10g.onnx") if (BUFFALO_DIR / name).is_file()),
+            None,
+        )
+        if detector is None or not (BUFFALO_DIR / "w600k_r50.onnx").is_file():
             raise FileNotFoundError(
                 f"buffalo_l models are missing under {BUFFALO_DIR}; run backend/download_models.py"
             )

@@ -24,9 +24,18 @@ MODELS_DIR = ARTIFACTS_DIR / "models"
 BUFFALO_DIR = MODELS_DIR / "buffalo_l"
 
 BUFFALO_URL = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
-# det_10 (detection + 5-point kps) and w600k_r50 (recognition) are the only
-# models the swap pipeline needs.
-BUFFALO_REQUIRED = ("det_10.onnx", "w600k_r50.onnx")
+# det_10g (detection + 5-point kps; the pack's current detector, named det_10
+# in older releases) and w600k_r50 (recognition) are the only models the swap
+# pipeline needs.
+BUFFALO_DETECTOR = ("det_10.onnx", "det_10g.onnx")
+BUFFALO_RECOGNIZER = "w600k_r50.onnx"
+
+
+def _buffalo_missing() -> list[str]:
+    required = [BUFFALO_DIR / BUFFALO_RECOGNIZER]
+    if not any((BUFFALO_DIR / name).is_file() for name in BUFFALO_DETECTOR):
+        required.insert(0, BUFFALO_DIR / BUFFALO_DETECTOR[0])
+    return [str(path) for path in required if not path.is_file() or path.stat().st_size == 0]
 
 INSWAPPER_REPO = "Khanjanan1/InsightFace-Face_Swapper-on_video"
 INSWAPPER_FILE = "inswapper_128.onnx"
@@ -59,11 +68,7 @@ def _stream_download(url: str, destination: Path, label: str) -> None:
 
 
 def _fetch_buffalo() -> None:
-    missing = [
-        name
-        for name in BUFFALO_REQUIRED
-        if not (BUFFALO_DIR / name).is_file() or (BUFFALO_DIR / name).stat().st_size == 0
-    ]
+    missing = _buffalo_missing()
     if not missing:
         print("Using cached buffalo_l pack in backend/artifacts/models/buffalo_l", flush=True)
         return
@@ -79,17 +84,13 @@ def _fetch_buffalo() -> None:
 
     # The zip usually contains a buffalo_l/ folder; some mirrors lay the
     # files flat, so normalise both layouts into BUFFALO_DIR.
-    if not (MODELS_DIR / BUFFALO_REQUIRED[0]).is_file() and not BUFFALO_DIR.is_dir():
+    if not (MODELS_DIR / BUFFALO_RECOGNIZER).is_file() and not BUFFALO_DIR.is_dir():
         BUFFALO_DIR.mkdir(parents=True, exist_ok=True)
         for item in MODELS_DIR.iterdir():
             if item.is_file() and item.suffix == ".onnx":
                 shutil.move(str(item), BUFFALO_DIR / item.name)
 
-    still_missing = [
-        name
-        for name in BUFFALO_REQUIRED
-        if not (BUFFALO_DIR / name).is_file() or (BUFFALO_DIR / name).stat().st_size == 0
-    ]
+    still_missing = _buffalo_missing()
     if still_missing:
         raise RuntimeError(f"buffalo_l pack did not extract correctly, missing: {still_missing}")
     zip_path.unlink(missing_ok=True)
