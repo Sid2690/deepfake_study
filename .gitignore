@@ -1,0 +1,10 @@
+# Model artifacts: about 830 MB of weights (buffalo_l pack + inswapper_128.onnx)
+# fetched from the InsightFace release / Hugging Face by backend/download_models.py
+# and cached by the temporary-model-server workflow.
+backend/artifacts/
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/

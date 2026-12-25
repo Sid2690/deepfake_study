@@ -1,0 +1,16 @@
+# Runtime dependencies for the Deepfake Study face-swap backend.
+#
+# Inference is InsightFace on onnxruntime (CPU): buffalo_l detection/recognition
+# plus the 554 MB inswapper_128 swap model. No torch is needed. The GitHub
+# Actions runner has no GPU, so every package here is CPU-only.
+#
+# insightface==0.7.3 compiles a small Cython extension at install time; Cython is
+# pinned below so the temporary-model-server workflow can build it deterministically.
+numpy==1.26.4
+Cython>=3.0,<3.1
+opencv-python-headless==4.10.0.84
+onnxruntime==1.19.2
+insightface==0.7.3
+gradio>=5.9,<6
+huggingface_hub>=0.26
+requests>=2.31
