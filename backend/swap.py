@@ -275,13 +275,24 @@ def _reencode(raw_video: Path, original_video: Path, workdir: Path):
     return raw_video, "mpeg4-part2 (ffmpeg failed — may not play in-browser)"
 
 
+QUALITY_PRESETS = {"best": 1, "balanced": 8, "fastest": 16}
+
+
 def swap_video(
     source_image_bgr,
     video_path: str,
     progress_cb=None,
     workdir: str | None = None,
+    det_every: int | str | None = None,
+    frame_step: int = 1,
 ):
     """Swap the face from ``source_image_bgr`` onto every face in the video.
+
+    ``det_every``: full detection interval — 1 detects on every frame (slowest,
+    best tracking), 8 balances speed and quality, 16 favours speed. ``None``
+    uses the DET_EVERY environment default. ``frame_step`` processes every
+    Nth frame only (output fps divided by N, duration preserved) for a
+    proportional speed-up on long clips.
 
     Returns a status payload plus the output path, mirroring the HF space's
     behaviour with the addition of browser-friendly encoding and input caps.
@@ -316,24 +327,39 @@ def swap_video(
             f"{MAX_FRAMES} frames (~{MAX_FRAMES / fps:.0f} s at {fps:.0f} fps). Please trim the video."
         )
 
+    step = max(1, int(frame_step or 1))
+    every = QUALITY_PRESETS.get(str(det_every or "").lower()) if det_every else None
+    if every is None:
+        every = max(1, int(det_every)) if det_every else DET_EVERY
+    out_fps = max(1.0, fps / step)
+
     workdir = Path(workdir or tempfile.mkdtemp(prefix="swap-"))
     workdir.mkdir(parents=True, exist_ok=True)
     raw_path = workdir / "swapped_raw.mp4"
-    out = cv2.VideoWriter(str(raw_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+    out = cv2.VideoWriter(str(raw_path), cv2.VideoWriter_fourcc(*"mp4v"), out_fps, (width, height))
     if not out.isOpened():
         cap.release()
         raise RuntimeError("Could not open the video writer.")
 
     started = time.perf_counter()
     processed = 0
+    frames_seen = 0
     swapped_faces = 0
     detections = 0
-    tracker = _FaceTracker(DET_EVERY)
+    tracker = _FaceTracker(every)
     try:
         while True:
             ok, frame = cap.read()
             if not ok:
                 break  # Exit if the video is finished
+            frames_seen += 1
+
+            # Frame sampling: process every step-th frame, keep duration by
+            # writing at fps/step. Progress tracks frames seen, not written.
+            if step > 1 and (frames_seen - 1) % step != 0:
+                if progress_cb and frame_count:
+                    progress_cb(min(0.99, frames_seen / frame_count), frames_seen, frame_count)
+                continue
 
             # Detect fully only when the tracker says so; otherwise flow-
             # propagate the last known landmarks (a few ms instead of ~300 ms).
@@ -366,7 +392,7 @@ def swap_video(
             out.write(result)
             processed += 1
             if progress_cb and frame_count:
-                progress_cb(min(0.99, processed / frame_count), processed, frame_count)
+                progress_cb(min(0.99, frames_seen / frame_count), frames_seen, frame_count)
     finally:
         cap.release()
         out.release()
@@ -380,11 +406,15 @@ def swap_video(
     payload = {
         "kind": "face-swap-status",
         "frames": processed,
+        "source_frames": frames_seen,
         "swapped_faces": swapped_faces,
-        "fps": round(fps, 2),
+        "fps": round(out_fps, 2),
+        "source_fps": round(fps, 2),
+        "det_every": every,
+        "frame_step": step,
         "width": width,
         "height": height,
-        "duration_s": round(processed / fps, 2),
+        "duration_s": round(frames_seen / fps, 2) if fps else round(processed / out_fps, 2),
         "process_s": round(elapsed, 1),
         "input_mb": round(size_mb, 1),
         "encoder": encoder_note,

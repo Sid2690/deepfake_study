@@ -18,6 +18,8 @@ const VIDEO_EXT = ["mp4", "avi", "mov"];
 
 const swapButton = document.querySelector("#swap");
 const clearButton = document.querySelector("#clear");
+const qualitySelect = document.querySelector("#quality");
+const samplingSelect = document.querySelector("#sampling");
 const imageInput = document.querySelector("#source-image");
 const videoInput = document.querySelector("#target-video");
 const imagePicker = document.querySelector("#image-picker");
@@ -184,6 +186,8 @@ async function startJob(base, paths) {
         size: videoFile.size,
       },
     },
+    qualitySelect.value,
+    samplingSelect.value,
   ];
   const response = await fetch(`${base}/gradio_api/call/predict`, {
     method: "POST",
@@ -271,7 +275,10 @@ function renderResult(outputs, elapsedMs) {
   const pills = [];
   if (status) {
     pills.push(`<span class="pill">faces swapped <strong>${status.swapped_faces}</strong> across <strong>${status.frames}</strong> frames</span>`);
-    pills.push(`<span class="pill"><strong>${status.width}×${status.height}</strong> · ${status.fps} fps · ${status.duration_s} s</span>`);
+    const qualityLabel = { 1: "Best", 8: "Balanced", 16: "Fastest" }[status.det_every] || `detect /${status.det_every}`;
+    const stepLabel = status.frame_step > 1 ? ` · sampled 1/${status.frame_step}` : "";
+    pills.push(`<span class="pill">quality <strong>${qualityLabel}</strong>${stepLabel}</span>`);
+    pills.push(`<span class="pill"><strong>${status.width}×${status.height}</strong> · ${status.fps} fps output${status.source_fps && status.source_fps !== status.fps ? ` (source ${status.source_fps})` : ""} · ${status.duration_s} s</span>`);
     if (typeof status.input_mb === "number") pills.push(`<span class="pill">input <strong>${status.input_mb} MB</strong></span>`);
     if (status.encoder) pills.push(`<span class="pill">encoder <strong>${String(status.encoder).replace(/</g, "&lt;")}</strong></span>`);
   } else {
@@ -347,6 +354,8 @@ function clearAll() {
   videoFile = null;
   imageInput.value = "";
   videoInput.value = "";
+  qualitySelect.value = "Balanced";
+  samplingSelect.value = "All frames";
   imagePicker.classList.remove("has-file");
   videoPicker.classList.remove("has-file");
   imagePicker.querySelector('[data-for="image"].picker-empty').hidden = false;

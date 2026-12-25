@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f7f8fa">
   <meta name="description" content="Swap a face onto a short video with InsightFace inswapper_128 — a synthetic-media study deployment.">
   <title>Deepfake Study — Face Swap</title>
-  <link rel="stylesheet" href="./styles.css?v=swap-2">
+  <link rel="stylesheet" href="./styles.css?v=swap-3">
 </head>
 <body>
   <main class="page">
@@ -69,6 +69,27 @@
           </button>
           <button id="clear" class="button button-secondary" type="button">Clear</button>
         </div>
+
+        <fieldset class="tuning">
+          <legend>Speed &amp; quality</legend>
+          <label class="tuning-row">
+            <span>Detection quality</span>
+            <select id="quality">
+              <option value="Best">Best — detect every frame (slowest)</option>
+              <option value="Balanced" selected>Balanced — re-detect every 8th frame</option>
+              <option value="Fastest">Fastest — re-detect every 16th frame</option>
+            </select>
+          </label>
+          <label class="tuning-row">
+            <span>Frame sampling</span>
+            <select id="sampling">
+              <option value="All frames" selected>All frames — full smoothness</option>
+              <option value="Every 2nd frame">Every 2nd frame — 2× faster</option>
+              <option value="Every 3rd frame">Every 3rd frame — 3× faster</option>
+            </select>
+          </label>
+          <p class="tuning-hint">Rough per-frame cost on the runner: Best ≈ 1 s · Balanced ≈ 0.3–0.5 s · Fastest ≈ 0.2–0.3 s — then divide by the sampling step. Sampling lowers output fps but keeps the duration.</p>
+        </fieldset>
         <p class="privacy-note">Files go straight to a temporary Actions runner, are processed there, and are discarded when the 6-hour rotation ends. Nothing is stored long-term.</p>
       </div>
 
@@ -107,6 +128,6 @@
       <span>Study deployment of the InsightFace video face swap · buffalo_l detection + inswapper_128 on CPU · temporary Actions backend behind a Cloudflare tunnel</span>
     </footer>
   </main>
-  <script src="./app.js?v=swap-2" defer></script>
+  <script src="./app.js?v=swap-3" defer></script>
 </body>
 </html>

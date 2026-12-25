@@ -66,12 +66,20 @@ def warm_up() -> bool:
     return _WARM
 
 
-def predict(source_image, target_video, progress=gr.Progress()):
+QUALITY_CHOICES = ["Best", "Balanced", "Fastest"]
+SAMPLING_CHOICES = ["All frames", "Every 2nd frame", "Every 3rd frame"]
+QUALITY_MAP = {"Best": 1, "Balanced": None, "Fastest": 16}  # None = server default
+STEP_MAP = {"All frames": 1, "Every 2nd frame": 2, "Every 3rd frame": 3}
+
+
+def predict(source_image, target_video, quality_mode, sample_mode, progress=gr.Progress()):
     """Swap the face from the source image onto every face in the video."""
     if source_image is None:
         raise gr.Error("Upload a source image first.")
     if target_video is None:
         raise gr.Error("Upload a target video first.")
+    det_every = QUALITY_MAP.get(quality_mode, None)
+    frame_step = STEP_MAP.get(sample_mode, 1)
 
     if isinstance(source_image, dict):  # gr.Image could hand back a file dict in some modes
         image_path = source_image.get("path")
@@ -93,7 +101,10 @@ def predict(source_image, target_video, progress=gr.Progress()):
 
     t0 = time.perf_counter()
     try:
-        payload, out_path = swap_video(bgr, str(video_file), progress_cb=_cb)
+        payload, out_path = swap_video(
+            bgr, str(video_file), progress_cb=_cb,
+            det_every=det_every, frame_step=frame_step,
+        )
     except SwapInputError as exc:
         raise gr.Error(str(exc)) from exc
     payload["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
@@ -119,7 +130,19 @@ with gr.Blocks(title="Deepfake Study — Face Swap", css=CUSTOM_CSS, theme=gr.th
         with gr.Column(scale=6, min_width=320):
             with gr.Group(elem_classes=["workspace"]):
                 src = gr.Image(label="Source image (the identity to apply)", type="numpy")
-                vid = gr.Video(label="Target video (MP4 or AVI, 90 MB / 600 frames max)")
+                vid = gr.Video(label="Target video (MP4 or AVI, 90 MB / 3,600 frames max)")
+                quality = gr.Radio(
+                    QUALITY_CHOICES,
+                    value="Balanced",
+                    label="Detection quality — full face detection frequency",
+                    info="Best re-detects every frame (~1 s/frame). Balanced tracks landmarks and re-detects every 8th (~0.3–0.5 s/frame). Fastest re-detects every 16th.",
+                )
+                sampling = gr.Radio(
+                    SAMPLING_CHOICES,
+                    value="All frames",
+                    label="Frame sampling — process every Nth frame",
+                    info="Each step divides processing time; output duration is preserved by lowering fps. All frames keeps full smoothness.",
+                )
                 with gr.Row():
                     btn = gr.Button("Swap faces", variant="primary", scale=3)
                     clr = gr.Button("Clear", variant="secondary", scale=1)
@@ -127,12 +150,12 @@ with gr.Blocks(title="Deepfake Study — Face Swap", css=CUSTOM_CSS, theme=gr.th
             out_video = gr.Video(label="Swapped video")
             status = gr.JSON(label="Status data", visible=False)
 
-    btn.click(predict, inputs=[src, vid], outputs=[out_video, status])
-    clr.click(lambda: (None, None, None, None), outputs=[src, vid, out_video, status])
+    btn.click(predict, inputs=[src, vid, quality, sampling], outputs=[out_video, status])
+    clr.click(lambda: (None, None, "Balanced", "All frames", None, None), outputs=[src, vid, quality, sampling, out_video, status])
 
     gr.HTML(
         f"<div class='result-note'>Study deployment of the InsightFace video face swap. Caps per job: "
-        f"{MAX_FRAMES} frames, 90 MB video, 15 MB image. Roughly 1–2 s per frame on the Actions CPU runner.</div>"
+        f"{MAX_FRAMES} frames, 90 MB video, 15 MB image. Time depends on the quality and sampling settings.</div>"
     )
 
 
